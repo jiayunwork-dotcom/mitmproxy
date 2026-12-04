@@ -7,6 +7,10 @@
 
 ## Unreleased: mitmproxy next
 
+- Add a `save_review_required` option that gates the manual `save.file` and
+  `save.har` exports behind per-flow review approvals managed with the new
+  `save.review.approve` and `save.review.revoke` commands. Approved exports
+  contain only the reviewed flow versions and never include pre-edit backups.
 - Add a new `replay` proxy mode (`mitmdump --mode replay --server-replay FILE`)
   that serves responses exclusively from a local recording and never connects
   to upstream servers. Requests without a matching recorded response are

@@ -35,6 +35,9 @@ class SaveHar:
     @command.command("save.har")
     def export_har(self, flows: Sequence[flow.Flow], path: types.Path) -> None:
         """Export flows to an HAR (HTTP Archive) file."""
+        if "save_review_required" in ctx.options and ctx.options.save_review_required:
+            self._export_reviewed_har(flows, path)
+            return
 
         har = json.dumps(self.make_har(flows), indent=4).encode()
 
@@ -43,6 +46,39 @@ class SaveHar:
 
         with open(path, "wb") as f:
             f.write(har)
+
+        logging.log(ALERT, f"HAR file saved ({human.pretty_size(len(har))} bytes).")
+
+    def _export_reviewed_har(
+        self, flows: Sequence[flow.Flow], path: types.Path
+    ) -> None:
+        """
+        Reviewed HAR export: every flow has to carry a current approval, only
+        approved versions are encoded and the destination is replaced
+        atomically so that a failed save never alters the original file.
+        """
+        review = ctx.master.addons.get("savereview")
+        if path.startswith("+"):
+            raise exceptions.CommandError(
+                "Appending to an existing file is not allowed while "
+                "save_review_required is enabled."
+            )
+        snapshots = review.admit(flows)
+        # Rebuild flow objects from the reviewed snapshots so that the HAR is
+        # built from the approved version and the in-memory flows are never
+        # touched. The snapshots contain no backup entries.
+        reviewed_flows = [flow.Flow.from_state(s) for s in snapshots]
+        har = json.dumps(self.make_har(reviewed_flows), indent=4).encode()
+        if path.endswith(".zhar"):
+            har = zlib.compress(har, 9)
+
+        staged = review.stage(path)
+        with staged:
+            try:
+                staged.fo.write(har)
+            except OSError as e:
+                raise exceptions.CommandError(e) from e
+            review.verify_and_commit(staged, flows)
 
         logging.log(ALERT, f"HAR file saved ({human.pretty_size(len(har))} bytes).")
 

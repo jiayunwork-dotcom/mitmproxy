@@ -19,6 +19,7 @@ from mitmproxy import http
 from mitmproxy import io
 from mitmproxy import tcp
 from mitmproxy import udp
+from mitmproxy.addons import savereview
 from mitmproxy.log import ALERT
 
 
@@ -135,6 +136,10 @@ class Save:
         Save flows to a file. If the path starts with a +, flows are
         appended to the file, otherwise it is over-written.
         """
+        if "save_review_required" in ctx.options and ctx.options.save_review_required:
+            self._save_reviewed(flows, path)
+            logging.log(ALERT, f"Saved {len(flows)} flows.")
+            return
         try:
             with open(_path(path), _mode(path)) as f:
                 stream = io.FlowWriter(f)
@@ -149,6 +154,30 @@ class Save:
             )
         else:
             logging.log(ALERT, f"Saved {len(flows)} flows.")
+
+    def _save_reviewed(
+        self, flows: Sequence[flow.Flow], path: mitmproxy.types.Path
+    ) -> None:
+        """
+        Reviewed export path: only the approved version of each flow is
+        encoded, backups are stripped and the destination is replaced
+        atomically so that a failed save never alters the original file.
+        """
+        review = ctx.master.addons.get("savereview")
+        # Append mode is incompatible with the review guarantee.
+        if path.startswith("+"):
+            raise exceptions.CommandError(
+                "Appending to an existing file is not allowed while "
+                "save_review_required is enabled."
+            )
+        snapshots = review.admit(flows)
+        staged = review.stage(path)
+        with staged:
+            try:
+                savereview.write_reviewed_dump(snapshots, staged.fo)
+            except OSError as e:
+                raise exceptions.CommandError(e) from e
+            review.verify_and_commit(staged, flows)
 
     def tcp_start(self, flow: tcp.TCPFlow):
         if self.stream:

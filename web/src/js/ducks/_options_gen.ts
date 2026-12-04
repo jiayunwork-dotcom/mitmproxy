@@ -50,6 +50,7 @@ export interface OptionsState {
     rawtcp: boolean;
     readfile_filter: string | undefined;
     rfile: string | undefined;
+    save_review_required: boolean;
     save_stream_file: string | undefined;
     save_stream_filter: string | undefined;
     scripts: string[];
@@ -151,6 +152,7 @@ export const defaultState: OptionsState = {
     rawtcp: true,
     readfile_filter: undefined,
     rfile: undefined,
+    save_review_required: false,
     save_stream_file: undefined,
     save_stream_filter: undefined,
     scripts: [],
