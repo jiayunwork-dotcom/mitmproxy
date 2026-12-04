@@ -123,6 +123,10 @@ class NextLayer:
         tcp_based = context.client.transport_protocol == "tcp"
         udp_based = context.client.transport_protocol == "udp"
 
+        # 0)  Replay mode: serve recorded responses only, never talk to upstream servers.
+        if isinstance(context.client.proxy_mode, mode_specs.ReplayMode):
+            return self._setup_replay_mode(context, data_client)
+
         # 1)  check for --ignore/--allow
         if self._ignore_connection(context, data_client, data_server):
             return (
@@ -414,6 +418,30 @@ class NextLayer:
         return stack[0]
 
     @staticmethod
+    def _setup_replay_mode(context: Context, data_client: bytes) -> Layer:
+        """
+        Replay mode serves responses from a local server replay file, so we must
+        never select a layer that would resolve hostnames or connect to an
+        upstream server: Clients start with plain HTTP, may then establish a
+        CONNECT tunnel with TLS, and speak HTTP within that tunnel.
+        Everything else is rejected by closing the connection.
+        """
+        if isinstance(context.layers[-1], layers.ClientTLSLayer):
+            # We are inside the TLS session of a CONNECT tunnel and only accept HTTP here.
+            if context.client.alpn in HTTP_ALPNS or _starts_like_http(data_client):
+                return layers.HttpLayer(context, HTTPMode.replay)
+        elif any(isinstance(x, layers.HttpLayer) for x in context.layers):
+            # We are inside a CONNECT tunnel and expect the client to start TLS.
+            if len(data_client) < 3:
+                raise NeedsMoreData
+            if starts_like_tls_record(data_client):
+                return layers.ClientTLSLayer(context)
+        else:
+            # A fresh connection: clients of a replay proxy always start with plain HTTP.
+            return layers.HttpLayer(context, HTTPMode.replay)
+        return modes.CloseConnectionLayer(context)
+
+    @staticmethod
     def _is_destination_in_hosts(context: Context, hosts: Iterable[re.Pattern]) -> bool:
         return any(
             (context.server.address and rex.search(context.server.address[0]))
@@ -431,3 +459,17 @@ def _starts_like_quic(data_client: bytes) -> bool:
         return False
     else:
         return True
+
+
+def _starts_like_http(data_client: bytes) -> bool:
+    """
+    Returns True if the bytes look like the start of an HTTP request.
+
+    Raises:
+        NeedsMoreData, if there is not enough data to tell yet.
+    """
+    if len(data_client) < 3:
+        raise NeedsMoreData
+    # The first three bytes should be the HTTP verb, so A-Za-z is expected.
+    # (a server greeting would be uncharacteristic, and SSH is not HTTP.)
+    return data_client[:3].isalpha() and not data_client.startswith(b"SSH")

@@ -24,6 +24,7 @@ def test_make():
     for mode in [
         "regular",
         # "http3",
+        "replay",
         "upstream:example.com",
         "transparent",
         "reverse:example.com",

@@ -202,6 +202,19 @@ class TransparentMode(ProxyMode):
         _check_empty(self.data)
 
 
+class ReplayMode(ProxyMode):
+    """
+    A regular HTTP(S) proxy that only serves responses from a server replay file.
+    It never resolves hostnames, opens upstream connections, or forwards any data.
+    """
+
+    description = "replay proxy"
+    transport_protocol = TCP
+
+    def __post_init__(self) -> None:
+        _check_empty(self.data)
+
+
 class UpstreamMode(ProxyMode):
     """A regular HTTP(S) proxy, but all connections are forwarded to a second upstream HTTP(S) proxy."""
 

@@ -497,6 +497,11 @@ class RegularInstance(AsyncioServerInstance[mode_specs.RegularMode]):
         return layers.modes.HttpProxy(context)
 
 
+class ReplayInstance(AsyncioServerInstance[mode_specs.ReplayMode]):
+    def make_top_layer(self, context: Context) -> Layer:
+        return layers.modes.HttpReplayProxy(context)
+
+
 class UpstreamInstance(AsyncioServerInstance[mode_specs.UpstreamMode]):
     def make_top_layer(self, context: Context) -> Layer:
         return layers.modes.HttpUpstreamProxy(context)

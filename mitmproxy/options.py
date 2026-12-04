@@ -111,9 +111,11 @@ class Options(optmanager.OptManager):
             The proxy server type(s) to spawn. Can be passed multiple times.
 
             Mitmproxy supports "regular" (HTTP), "transparent", "socks5", "reverse:SPEC",
-            "upstream:SPEC", and "wireguard[:PATH]" proxy servers. For reverse and upstream proxy modes, SPEC
+            "upstream:SPEC", "replay", and "wireguard[:PATH]" proxy servers. For reverse and upstream proxy modes, SPEC
             is host specification in the form of "http[s]://host[:port]". For WireGuard mode, PATH may point to
             a file containing key material. If no such file exists, it will be created on startup.
+            Replay mode is a regular HTTP proxy that only serves responses from the `server_replay` file
+            and never connects to upstream servers.
 
             You may append `@listen_port` or `@listen_host:listen_port` to override `listen_host` or `listen_port` for
             a specific proxy mode. Features such as client playback will use the first mode to determine

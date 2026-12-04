@@ -37,6 +37,7 @@ from mitmproxy.test import tflow
 from mitmproxy.udp import UDPFlow
 from test.mitmproxy.proxy.layers.test_tls import reply_tls_start_client
 from test.mitmproxy.proxy.layers.test_tls import reply_tls_start_server
+from test.mitmproxy.proxy.tutils import BytesMatching
 from test.mitmproxy.proxy.tutils import Placeholder
 from test.mitmproxy.proxy.tutils import Playbook
 from test.mitmproxy.proxy.tutils import reply
@@ -591,4 +592,26 @@ def test_socks5_premature_close(tctx: Context):
         >> ConnectionClosed(tctx.client)
         << Log(r"Client closed connection before completing SOCKS5 handshake: b'\x05'")
         << CloseConnection(tctx.client)
+    )
+
+
+def test_replay_proxy(tctx: Context):
+    """The replay proxy top layer delegates everything to the next layer."""
+    tctx.client.proxy_mode = ProxyMode.parse("replay")
+    assert (
+        Playbook(modes.HttpReplayProxy(tctx), hooks=False)
+        >> DataReceived(tctx.client, b"GET http://example.com/ HTTP/1.1\r\n\r\n")
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(lambda ctx: http.HttpLayer(ctx, HTTPMode.replay))
+        << SendData(tctx.client, BytesMatching(b"502 Bad Gateway"))
+    )
+
+
+def test_close_connection_layer(tctx: Context):
+    """The CloseConnectionLayer closes the client connection and ignores everything else."""
+    assert (
+        Playbook(modes.CloseConnectionLayer(tctx))
+        << CloseConnection(tctx.client)
+        >> DataReceived(tctx.client, b"garbage")
+        >> ConnectionClosed(tctx.client)
     )

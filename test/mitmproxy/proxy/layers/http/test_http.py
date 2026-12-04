@@ -1715,6 +1715,217 @@ def test_connect_unauthorized(tctx):
     )
 
 
+def test_replay_mode_response_set_by_addon(tctx):
+    """In replay mode, a response set by an addon (e.g. serverplayback) is served without any upstream connection."""
+    flow = Placeholder(HTTPFlow)
+
+    def set_response(f: HTTPFlow):
+        f.response = Response.make(200, b"replayed!")
+
+    assert (
+        Playbook(http.HttpLayer(tctx, HTTPMode.replay))
+        >> DataReceived(
+            tctx.client,
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        << http.HttpRequestHeadersHook(flow)
+        >> reply()
+        << http.HttpRequestHook(flow)
+        >> reply(side_effect=set_response)
+        << http.HttpResponseHeadersHook(flow)
+        >> reply()
+        << http.HttpResponseHook(flow)
+        >> reply()
+        << SendData(
+            tctx.client, b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nreplayed!"
+        )
+    )
+
+
+def test_replay_mode_no_match(tctx):
+    """Requests without a recorded response get a 502 and are never forwarded."""
+    flow = Placeholder(HTTPFlow)
+    assert (
+        Playbook(http.HttpLayer(tctx, HTTPMode.replay))
+        >> DataReceived(
+            tctx.client,
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        << http.HttpRequestHeadersHook(flow)
+        >> reply()
+        << http.HttpRequestHook(flow)
+        >> reply()
+        << http.HttpResponseHeadersHook(flow)
+        >> reply()
+        << http.HttpResponseHook(flow)
+        >> reply()
+        << SendData(tctx.client, BytesMatching(b"502 Bad Gateway"))
+    )
+    assert flow().response.status_code == 502
+
+
+def test_replay_mode_upgrade(tctx):
+    """Upgrade requests get a 501, and no replay entry is consumed (no request hook)."""
+    flow = Placeholder(HTTPFlow)
+    assert (
+        Playbook(http.HttpLayer(tctx, HTTPMode.replay))
+        >> DataReceived(
+            tctx.client,
+            b"GET http://example.com/ HTTP/1.1\r\n"
+            b"Host: example.com\r\n"
+            b"Connection: upgrade\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Sec-WebSocket-Version: 13\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        << http.HttpRequestHeadersHook(flow)
+        >> reply()
+        << http.HttpResponseHeadersHook(flow)
+        >> reply()
+        << http.HttpResponseHook(flow)
+        >> reply()
+        << SendData(tctx.client, BytesMatching(b"501"))
+    )
+    assert flow().response.status_code == 501
+
+
+def test_replay_mode_recorded_101_not_upgraded(tctx):
+    """A recorded 101 response must not make replay mode switch protocols."""
+    flow = Placeholder(HTTPFlow)
+
+    def set_response(f: HTTPFlow):
+        f.response = Response.make(
+            101, headers={"Connection": "upgrade", "upgrade": "websocket"}
+        )
+
+    assert (
+        Playbook(http.HttpLayer(tctx, HTTPMode.replay))
+        >> DataReceived(
+            tctx.client,
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        << http.HttpRequestHeadersHook(flow)
+        >> reply()
+        << http.HttpRequestHook(flow)
+        >> reply(side_effect=set_response)
+        << http.HttpResponseHeadersHook(flow)
+        >> reply()
+        << http.HttpResponseHook(flow)
+        >> reply()
+        << SendData(tctx.client, BytesMatching(b"101 Switching Protocols"))
+    )
+
+
+def test_replay_mode_request_body_fully_buffered(tctx):
+    """Request bodies are consumed in full before matching, even past the streaming threshold."""
+    tctx.options.stream_large_bodies = "3"
+    flow = Placeholder(HTTPFlow)
+    playbook = Playbook(http.HttpLayer(tctx, HTTPMode.replay))
+    assert (
+        playbook
+        >> DataReceived(
+            tctx.client,
+            b"POST http://example.com/ HTTP/1.1\r\n"
+            b"Host: example.com\r\n"
+            b"Content-Length: 6\r\n\r\n",
+        )
+        << http.HttpRequestHeadersHook(flow)
+        >> reply()
+        >> DataReceived(tctx.client, b"abc")
+        >> DataReceived(tctx.client, b"def")
+        << http.HttpRequestHook(flow)
+        >> reply()
+        << http.HttpResponseHeadersHook(flow)
+        >> reply()
+        << http.HttpResponseHook(flow)
+        >> reply()
+        << SendData(tctx.client, BytesMatching(b"502 Bad Gateway"))
+    )
+    assert flow().request.content == b"abcdef"
+
+
+def test_replay_mode_request_stream_ignored(tctx):
+    """An addon cannot trick replay mode into streaming a request to an upstream server."""
+    flow = Placeholder(HTTPFlow)
+
+    def enable_streaming(f: HTTPFlow):
+        f.request.stream = True
+
+    assert (
+        Playbook(http.HttpLayer(tctx, HTTPMode.replay))
+        >> DataReceived(
+            tctx.client,
+            b"POST http://example.com/ HTTP/1.1\r\n"
+            b"Host: example.com\r\n"
+            b"Content-Length: 3\r\n\r\n"
+            b"abc",
+        )
+        << http.HttpRequestHeadersHook(flow)
+        >> reply(side_effect=enable_streaming)
+        << http.HttpRequestHook(flow)
+        >> reply()
+        << http.HttpResponseHeadersHook(flow)
+        >> reply()
+        << http.HttpResponseHook(flow)
+        >> reply()
+        << SendData(tctx.client, BytesMatching(b"502 Bad Gateway"))
+    )
+
+
+def test_replay_mode_body_size_limit(tctx):
+    """The request body size limit still applies in replay mode."""
+    tctx.options.body_size_limit = "3"
+    flow = Placeholder(HTTPFlow)
+    assert (
+        Playbook(http.HttpLayer(tctx, HTTPMode.replay))
+        >> DataReceived(
+            tctx.client,
+            b"POST http://example.com/ HTTP/1.1\r\n"
+            b"Host: example.com\r\n"
+            b"Content-Length: 6\r\n\r\n",
+        )
+        << http.HttpRequestHeadersHook(flow)
+        >> reply()
+        << http.HttpErrorHook(flow)
+        >> reply()
+        << SendData(tctx.client, BytesMatching(b"413 Payload Too Large"))
+        << CloseConnection(tctx.client)
+    )
+
+
+@pytest.mark.parametrize("connection_strategy", ["lazy", "eager"])
+def test_replay_mode_connect(tctx, connection_strategy):
+    """CONNECT in replay mode never opens an upstream connection, even with the eager connection strategy."""
+    tctx.options.connection_strategy = connection_strategy
+    flow = Placeholder(HTTPFlow)
+    assert (
+        Playbook(http.HttpLayer(tctx, HTTPMode.replay))
+        >> DataReceived(
+            tctx.client,
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        )
+        << http.HttpConnectHook(Placeholder())
+        >> reply()
+        << http.HttpConnectedHook(Placeholder())
+        >> reply()
+        << SendData(tctx.client, b"HTTP/1.1 200 Connection established\r\n\r\n")
+        >> DataReceived(tctx.client, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        << layer.NextLayerHook(Placeholder())
+        >> reply_next_layer(lambda ctx: http.HttpLayer(ctx, HTTPMode.replay))
+        << http.HttpRequestHeadersHook(flow)
+        >> reply()
+        << http.HttpRequestHook(flow)
+        >> reply()
+        << http.HttpResponseHeadersHook(flow)
+        >> reply()
+        << http.HttpResponseHook(flow)
+        >> reply()
+        << SendData(tctx.client, BytesMatching(b"502 Bad Gateway"))
+    )
+    assert tctx.server.address == ("example.com", 443)
+    assert not tctx.server.connected
+
+
 def flows_tracked() -> int:
     return sum(isinstance(x, HTTPFlow) for x in gc.get_objects())
 

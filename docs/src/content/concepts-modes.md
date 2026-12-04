@@ -12,6 +12,7 @@ menu:
 - [WireGuard](#wireguard-transparent-proxy)
 - [Reverse Proxy](#reverse-proxy)
 - [Upstream Proxy](#upstream-proxy)
+- [Replay Proxy](#replay-proxy)
 - [SOCKS Proxy](#socks-proxy)
 - [DNS Server](#dns-server)
 
@@ -324,6 +325,39 @@ mitmproxy supports both explicit HTTP and explicit HTTPS in upstream
 proxy mode. You could in theory chain multiple mitmproxy instances in a
 row, but that doesn't make any sense in practice (i.e. outside of our
 tests).
+
+## Replay Proxy
+
+```shell
+mitmdump --mode replay --server-replay traffic.mitm
+```
+
+In replay mode, mitmproxy acts as a regular HTTP(S) proxy, but instead of
+forwarding requests to their destination, it answers them from a local
+recording (see [server-side replay]({{< relref "overview-features"
+>}}#server-side-replay)). The proxy never resolves hostnames, connects to
+upstream servers, or forwards any data. This makes replay mode ideal to
+serve recorded traffic in a hermetic environment, e.g. for reproducible
+tests. The replay file uses the standard mitmproxy flow format, as written
+by `mitmdump -w`.
+
+Clients use a replay proxy like a regular forward proxy: plaintext HTTP
+requests are answered directly from the recording. `CONNECT` requests
+establish a tunnel, after which mitmproxy completes TLS with the client
+using its own certificate authority, again entirely locally (even with
+`connection_strategy` set to `eager` or `upstream_cert` enabled). HTTP/1.1
+and HTTP/2 requests within the tunnel are replayed as well. If the client
+sends non-TLS data within the tunnel, or non-HTTP data within TLS, the
+connection is closed.
+
+Request matching uses the usual `server_replay_*` options. Request bodies
+are always consumed in full before matching, and the `body_size_limit`
+option applies as usual (`413 Payload Too Large`). Requests for which no
+recorded response is found are answered with a `502 Bad Gateway` response,
+even if `server_replay_extra` is set to `forward`. Requests with an
+`Upgrade` header (e.g. WebSocket handshakes) cannot be replayed and are
+answered with `501 Not Implemented`. Recorded responses are consumed on
+use unless `server_replay_reuse` is set.
 
 ## SOCKS Proxy
 

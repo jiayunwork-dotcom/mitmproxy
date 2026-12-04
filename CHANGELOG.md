@@ -7,6 +7,10 @@
 
 ## Unreleased: mitmproxy next
 
+- Add a new `replay` proxy mode (`mitmdump --mode replay --server-replay FILE`)
+  that serves responses exclusively from a local recording and never connects
+  to upstream servers. Requests without a matching recorded response are
+  answered with a 502 response.
 
 ## 02 August 2024: mitmproxy 10.4.2
 

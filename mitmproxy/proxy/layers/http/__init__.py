@@ -70,6 +70,7 @@ class HTTPMode(enum.Enum):
     regular = 1
     transparent = 2
     upstream = 3
+    replay = 4
 
 
 def validate_request(mode: HTTPMode, request: http.Request) -> str | None:
@@ -244,7 +245,7 @@ class HttpStream(layer.Layer):
                     "https" if self.context.client.tls else "http"
                 )
 
-        if self.mode is HTTPMode.regular and not (
+        if self.mode in (HTTPMode.regular, HTTPMode.replay) and not (
             self.flow.request.is_http2 or self.flow.request.is_http3
         ):
             # Set the request target to origin-form for HTTP/1, some servers don't support absolute-form requests.
@@ -270,6 +271,19 @@ class HttpStream(layer.Layer):
         if (yield from self.check_killed(True)):
             return
 
+        if self.mode is HTTPMode.replay and "upgrade" in self.flow.request.headers:
+            # We cannot replay protocol upgrades (e.g. WebSockets), so we reject them right away.
+            # This happens before the request hook is triggered, so no replay entry is consumed.
+            self.flow.response = http.Response.make(
+                501, "Cannot replay HTTP protocol upgrades."
+            )
+            self.flow.response.timestamp_start = time.time()
+            yield HttpResponseHeadersHook(self.flow)
+            if (yield from self.check_killed(True)):
+                return
+            self.client_state = self.state_errored
+            return (yield from self.send_response())
+
         if self.flow.request.headers.get("expect", "").lower() == "100-continue":
             continue_response = http.Response.make(100)
             continue_response.headers.clear()
@@ -278,7 +292,9 @@ class HttpStream(layer.Layer):
             )
             self.flow.request.headers.pop("expect")
 
-        if self.flow.request.stream:
+        if self.flow.request.stream and self.mode is not HTTPMode.replay:
+            # Replay mode always consumes the entire request body before matching,
+            # so we never stream the request to an upstream server here.
             yield from self.start_request_stream()
         else:
             self.client_state = self.state_consume_request_body
@@ -361,7 +377,14 @@ class HttpStream(layer.Layer):
             yield HttpRequestHook(self.flow)
             if (yield from self.check_killed(True)):
                 return
-            elif self.flow.response:
+            elif self.flow.response or self.mode is HTTPMode.replay:
+                if not self.flow.response:
+                    # Replay mode never forwards requests to an upstream server.
+                    # If no recorded response matches, we return a 502 instead.
+                    self.flow.response = http.Response.make(
+                        502,
+                        "No recorded response matches this request.",
+                    )
                 # response was set by an inline script.
                 # we now need to emulate the responseheaders hook.
                 self.flow.response.timestamp_start = time.time()
@@ -514,7 +537,10 @@ class HttpStream(layer.Layer):
             self.flow.live = False
 
         assert self.flow.response
-        if self.flow.response.status_code == 101:
+        if self.flow.response.status_code == 101 and self.mode is not HTTPMode.replay:
+            # Replay mode does not switch protocols: upgrade requests are
+            # already rejected with a 501, and a recorded 101 response must
+            # not make us forward raw traffic to an upstream server.
             if self.flow.websocket:
                 self.child_layer = websocket.WebsocketLayer(self.context, self.flow)
             elif self.context.options.rawtcp:
@@ -602,8 +628,14 @@ class HttpStream(layer.Layer):
             return True
 
         # Step 3: Do we need to stream this?
+        # Replay mode never streams: request bodies are always consumed in full
+        # before matching, and responses are served from memory.
         max_stream_size = human.parse_size(self.context.options.stream_large_bodies)
-        if max_stream_size is not None and expected_size > max_stream_size:
+        if (
+            self.mode is not HTTPMode.replay
+            and max_stream_size is not None
+            and expected_size > max_stream_size
+        ):
             if request:
                 self.flow.request.stream = True
                 if self.request_body_buf:
@@ -712,6 +744,8 @@ class HttpStream(layer.Layer):
 
         if self.mode == HTTPMode.regular:
             yield from self.handle_connect_regular()
+        elif self.mode == HTTPMode.replay:
+            yield from self.handle_connect_replay()
         else:
             yield from self.handle_connect_upstream()
 
@@ -728,6 +762,13 @@ class HttpStream(layer.Layer):
                     f"If you plan to redirect requests away from this server, "
                     f"consider setting `connection_strategy` to `lazy` to suppress early connections.",
                 )
+        self.child_layer = layer.NextLayer(self.context)
+        yield from self.handle_connect_finish()
+
+    def handle_connect_replay(self):
+        # Replay mode never opens upstream connections, so there is nothing to
+        # establish eagerly here, no matter the connection_strategy.
+        # TLS with the client is then done locally by the next layer.
         self.child_layer = layer.NextLayer(self.context)
         yield from self.handle_connect_finish()
 

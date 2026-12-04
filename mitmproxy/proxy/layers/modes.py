@@ -29,6 +29,40 @@ class HttpProxy(layer.Layer):
         yield from child_layer.handle_event(event)
 
 
+class HttpReplayProxy(layer.Layer):
+    """
+    The top layer for replay mode connections.
+
+    Clients use this listener like a regular HTTP proxy, but all requests are
+    answered from a local server replay file. The actual protocol detection is
+    done by the NextLayer addon, which takes special care to never select a
+    layer that would connect to an upstream server for this mode.
+    """
+
+    @expect(events.Start)
+    def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
+        child_layer = layer.NextLayer(self.context)
+        self._handle_event = child_layer.handle_event
+        yield from child_layer.handle_event(event)
+
+
+class CloseConnectionLayer(layer.Layer):
+    """
+    A layer that immediately closes the client connection and ignores everything afterwards.
+
+    This is used to reject connections that do not speak the expected protocol
+    in contexts where no fallback to another protocol is allowed.
+    """
+
+    @expect(events.Start)
+    def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
+        yield commands.CloseConnection(self.context.client)
+        self._handle_event = self._drop
+
+    def _drop(self, event: events.Event) -> layer.CommandGenerator[None]:
+        yield from ()
+
+
 class HttpUpstreamProxy(layer.Layer):
     @expect(events.Start)
     def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:

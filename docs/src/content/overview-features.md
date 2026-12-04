@@ -313,6 +313,13 @@ specifying headers to include, request parameters to exclude, etc. These options
 are collected under the `server_replay` prefix - please see the built-in
 documentation for details.
 
+By default, requests that do not match a recorded response are forwarded to
+the upstream server (subject to the `server_replay_extra` option). If you
+want to serve recordings exclusively, without any upstream connections, use
+[replay mode]({{< relref "concepts-modes" >}}#replay-proxy)
+(`mitmdump --mode replay --server-replay traffic.mitm`), which answers
+unmatched requests with a `502 Bad Gateway` response instead.
+
 ### Response refreshing
 
 Simply replaying server responses without modification will often result in

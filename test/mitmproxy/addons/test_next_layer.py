@@ -534,6 +534,120 @@ explicit_proxy_configs = [
     ),
 ]
 
+replay_proxy_configs = [
+    pytest.param(
+        TConf(
+            before=[modes.HttpReplayProxy],
+            after=[modes.HttpReplayProxy, HttpLayer],
+            proxy_mode="replay",
+            data_client=http_get_absolute,
+        ),
+        id="replay proxy: plain http",
+    ),
+    pytest.param(
+        TConf(
+            before=[modes.HttpReplayProxy],
+            after=[modes.HttpReplayProxy, HttpLayer],
+            proxy_mode="replay",
+            ignore_hosts=[".+"],
+            tcp_hosts=[".+"],
+            data_client=http_get_absolute,
+        ),
+        id="replay proxy: ignore_hosts and tcp_hosts are disregarded",
+    ),
+    pytest.param(
+        TConf(
+            before=[
+                modes.HttpReplayProxy,
+                partial(HttpLayer, mode=HTTPMode.replay),
+                partial(HttpStream, stream_id=1),
+            ],
+            after=[modes.HttpReplayProxy, HttpLayer, HttpStream, ClientTLSLayer],
+            proxy_mode="replay",
+            data_client=client_hello_with_extensions,
+        ),
+        id="replay proxy: TLS in CONNECT tunnel",
+    ),
+    pytest.param(
+        TConf(
+            before=[
+                modes.HttpReplayProxy,
+                partial(HttpLayer, mode=HTTPMode.replay),
+                partial(HttpStream, stream_id=1),
+            ],
+            after=[
+                modes.HttpReplayProxy,
+                HttpLayer,
+                HttpStream,
+                modes.CloseConnectionLayer,
+            ],
+            proxy_mode="replay",
+            data_client=http_get,
+        ),
+        id="replay proxy: non-TLS in CONNECT tunnel is rejected",
+    ),
+    pytest.param(
+        TConf(
+            before=[
+                modes.HttpReplayProxy,
+                partial(HttpLayer, mode=HTTPMode.replay),
+                partial(HttpStream, stream_id=1),
+                ClientTLSLayer,
+            ],
+            after=[
+                modes.HttpReplayProxy,
+                HttpLayer,
+                HttpStream,
+                ClientTLSLayer,
+                HttpLayer,
+            ],
+            proxy_mode="replay",
+            data_client=http_get,
+        ),
+        id="replay proxy: HTTP within TLS",
+    ),
+    pytest.param(
+        TConf(
+            before=[
+                modes.HttpReplayProxy,
+                partial(HttpLayer, mode=HTTPMode.replay),
+                partial(HttpStream, stream_id=1),
+                ClientTLSLayer,
+            ],
+            after=[
+                modes.HttpReplayProxy,
+                HttpLayer,
+                HttpStream,
+                ClientTLSLayer,
+                HttpLayer,
+            ],
+            proxy_mode="replay",
+            alpn=b"h2",
+        ),
+        id="replay proxy: HTTP/2 ALPN within TLS",
+    ),
+    pytest.param(
+        TConf(
+            before=[
+                modes.HttpReplayProxy,
+                partial(HttpLayer, mode=HTTPMode.replay),
+                partial(HttpStream, stream_id=1),
+                ClientTLSLayer,
+            ],
+            after=[
+                modes.HttpReplayProxy,
+                HttpLayer,
+                HttpStream,
+                ClientTLSLayer,
+                modes.CloseConnectionLayer,
+            ],
+            proxy_mode="replay",
+            data_client=b"\x00\x01\x02\x03",
+        ),
+        id="replay proxy: non-HTTP within TLS is rejected",
+    ),
+]
+
 reverse_proxy_configs = []
 for proto_plain, proto_enc, app_layer in [
     ("udp", "dtls", UDPLayer),
@@ -789,6 +903,7 @@ transparent_proxy_configs = [
     "test_conf",
     [
         *explicit_proxy_configs,
+        *replay_proxy_configs,
         *reverse_proxy_configs,
         *transparent_proxy_configs,
     ],
@@ -827,3 +942,48 @@ def test_next_layer(
         last_layer = ctx.layers[-1]
         if isinstance(last_layer, (UDPLayer, TCPLayer)):
             assert bool(last_layer.flow) ^ test_conf.ignore_conn
+
+
+def test_replay_mode_uses_replay_http_mode():
+    """The HTTP layers selected in replay mode must use HTTPMode.replay."""
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        ctx = Context(
+            Client(peername=("192.168.0.42", 51234), sockname=("0.0.0.0", 8080)),
+            tctx.options,
+        )
+        ctx.client.proxy_mode = ProxyMode.parse("replay")
+        ctx.layers = [modes.HttpReplayProxy(ctx)]
+        result = nl._next_layer(ctx, data_client=http_get_absolute, data_server=b"")
+        assert isinstance(result, HttpLayer)
+        assert result.mode is HTTPMode.replay
+
+        # ...and the same applies within a CONNECT+TLS tunnel.
+        ctx.layers.append(ClientTLSLayer(ctx))
+        result = nl._next_layer(ctx, data_client=http_get, data_server=b"")
+        assert isinstance(result, HttpLayer)
+        assert result.mode is HTTPMode.replay
+
+
+def test_replay_mode_waits_for_more_data():
+    """Replay mode must not reject trickling clients prematurely."""
+    nl = NextLayer()
+    with taddons.context(nl) as tctx:
+        ctx = Context(
+            Client(peername=("192.168.0.42", 51234), sockname=("0.0.0.0", 8080)),
+            tctx.options,
+        )
+        ctx.client.proxy_mode = ProxyMode.parse("replay")
+        ctx.layers = [
+            modes.HttpReplayProxy(ctx),
+            HttpLayer(ctx, HTTPMode.replay),
+            HttpStream(ctx, 1),
+        ]
+        # Not enough data to tell if this is TLS yet.
+        with pytest.raises(NeedsMoreData):
+            nl._next_layer(ctx, data_client=b"\x16", data_server=b"")
+
+        # Same within TLS: not enough data to tell if this is HTTP yet.
+        ctx.layers.append(ClientTLSLayer(ctx))
+        with pytest.raises(NeedsMoreData):
+            nl._next_layer(ctx, data_client=b"GE", data_server=b"")
